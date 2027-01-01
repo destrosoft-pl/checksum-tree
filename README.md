@@ -2,6 +2,21 @@
 
 A Python command-line application for calculating and verifying checksums in a directory tree. Requires Python 3.10 or later. No additional libraries are needed at runtime.
 
+## Why Checksum Tree?
+
+Checksum Tree is designed for **long-term file management and integrity monitoring** of local archives, backups, and large file collections. It keeps a checksum manifest in each directory and records when each file was last successfully verified, so you can track the state of a collection and plan recurring integrity checks over months or years.
+
+- **Selective verification** checks files whose last successful verification is older than a chosen date or number of months.
+- **Long-term oversight** keeps verification dates and outcomes alongside each file's checksum, helping you identify files that need another check and review the latest result.
+- **Preserved reference checksums** help reveal unexpected changes. A failed verification records the outcome while keeping the original checksum and last successful verification date.
+- **Incremental processing** calculates missing checksums and saves completed results periodically. After Ctrl+C, rerunning `calculate` can continue with the remaining files.
+- **Portable manifests** use UTF-8 CSV files stored alongside the files they describe. Each entry records its own algorithm and verification metadata.
+- **Practical archive management** identifies files without checksums and entries for deleted files, supports inherited exclusion rules, and lets you clean up missing-file entries explicitly.
+- **Windows integration** includes a standalone executable and Explorer context-menu actions for common tasks.
+- **Visible progress and reporting** show processed and total sizes in an interactive terminal and save detailed reports for later review.
+
+Checksum Tree supports CRC32, MD5, SHA-256, BLAKE2b, SHA-512, and SHA3-512. SHA-256 is the default for new calculations.
+
 ## Usage
 
 From the project directory:
@@ -26,17 +41,17 @@ Optionally install the command in your active environment with `python -m pip in
 
 | Command | Behavior |
 | --- | --- |
-| `calculate DIRECTORY` | Calculates checksums only for files without an entry. |
-| `calculate DIRECTORY --force` | Recalculates all included files and resets their successful verification dates. |
+| `calculate DIRECTORY` | Calculates checksums for files without an entry. Sets `last_calculated_at` for new entries and leaves existing entries unchanged. |
+| `calculate DIRECTORY --force` | Recalculates all included files, updates `last_calculated_at`, and resets verification dates and status to `-`. |
 | `calculate DIRECTORY --algorithm NAME` | Uses the selected algorithm for missing checksums. Combine with `--force` to replace existing checksums. |
 | `missing DIRECTORY` | Reports the number of files without a manifest entry. Add `--verbose` to list them. |
 | `orphaned DIRECTORY` | Finds manifest entries whose files no longer exist. Add `--verbose` to see their paths. |
 | `clean DIRECTORY` | Removes entries for files that no longer exist. Add `--verbose` to see removed paths. |
-| `verify DIRECTORY` | Compares checksums and records the date only when they match. |
+| `verify DIRECTORY` | Compares stored checksums and updates the verification attempt date and status. Updates the last successful verification date only on a match. |
 | `verify DIRECTORY --before DATE` | Verifies entries last verified before the ISO date, including never-verified entries. |
 | `verify DIRECTORY --months N` | Verifies entries last verified more than N calendar months ago, including never-verified entries. |
-| `calculate-file FILE [--algorithm NAME]` | Recalculates one file's checksum and preserves other entries. |
-| `verify-file FILE` | Verifies one file and updates its date when the checksums match. |
+| `calculate-file FILE [--algorithm NAME]` | Recalculates one file's checksum, updates `last_calculated_at`, and resets its verification metadata. Other entries are preserved. |
+| `verify-file FILE` | Verifies one file and updates its verification attempt date and status. Updates the last successful verification date only on a match. |
 
 `--before` and `--months` are mutually exclusive. A date without a time means midnight UTC. A timezone-aware ISO timestamp such as `2026-01-01T12:00:00Z` is also accepted. Entries exactly at the cutoff are skipped. During verification, a missing checksum is reported as `missing` and is not calculated automatically.
 
@@ -83,6 +98,18 @@ Each processed directory has one `checksum_tree.csv` containing entries for file
 ```
 
 All fields, including headers, are written in double quotes. The algorithm is recorded per file. Dates use UTC, and `-` indicates an unknown date. `last_verification_attempt_at` records the latest attempt, while `last_successful_verification_at` changes only after a match. Date-based verification uses the last successful verification.
+
+The following table summarizes how commands update the date fields in an entry.
+
+| Operation | `last_calculated_at` | `last_verification_attempt_at` | `last_successful_verification_at` |
+| --- | --- | --- | --- |
+| Calculate a new checksum | Current UTC time | `-` | `-` |
+| Recalculate a checksum | Current UTC time | `-` | `-` |
+| Verify: match | Unchanged | Current UTC time | Current UTC time |
+| Verify: mismatch, missing file, or error | Unchanged | Current UTC time | Unchanged |
+| Skip verification due to the date cutoff | Unchanged | Unchanged | Unchanged |
+
+Verification updates apply to existing entries. A file without a checksum has no entry to update. Listing files and removing orphaned entries do not update the dates of retained entries.
 
 `last_verification_status` records the latest outcome: `ok`, `mismatch`, `missing_file`, `error`, or `-` for no attempt. A mismatch or error preserves the stored checksum and last successful verification date. Recalculating a checksum resets verification metadata.
 
