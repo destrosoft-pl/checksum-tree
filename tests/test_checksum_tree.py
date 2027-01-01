@@ -547,6 +547,28 @@ class ChecksumTreeTests(unittest.TestCase):
         self.assertEqual(self.run_cli("verify-file", file)[0], 0)
         self.assertNotEqual(core.read_manifest(file.parent)[file.name].last_successful_verification_at, "-")
 
+    def test_gpg4win_import_strips_windows_and_unix_paths(self):
+        first = self.put("first file.txt", "abc")
+        second = self.put("second.txt", "def")
+        content = (
+            f"{core.checksum(first)}  C:\\Archive\\first file.txt\n"
+            f"{core.checksum(second)}  /old/archive/second.txt\n"
+        )
+        source = self.put(core.GPG4WIN_MANIFEST, content)
+        self.assertEqual(self.run_cli("missing", self.root)[0], 0)
+        self.assertFalse(source.exists())
+        self.assertEqual(set(core.read_manifest(self.root)), {first.name, second.name})
+        self.assertEqual(self.run_cli("verify", self.root)[0], 0)
+
+    def test_gpg4win_duplicate_basenames_preserve_source(self):
+        digest = "a" * 64
+        source = self.put(core.GPG4WIN_MANIFEST,
+                          f"{digest}  C:\\one\\file.txt\n{digest}  /two/file.txt\n")
+        original = source.read_bytes()
+        self.assertEqual(self.run_cli("missing", self.root)[0], 2)
+        self.assertEqual(source.read_bytes(), original)
+        self.assertFalse((self.root / core.MANIFEST).exists())
+
     def test_existing_manifest_takes_precedence_over_sha256sum(self):
         self.put("file.txt")
         self.run_cli("calculate", self.root)

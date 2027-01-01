@@ -12,7 +12,7 @@ The Python command-line application must meet the following requirements.
    ```
 
 4. Each directory and subdirectory must have its own `checksum_tree.csv` containing all checksum information for that directory.
-5. Support the legacy Gpg4win format, including `sha256sum.txt`.
+5. Support the legacy Gpg4win format in `sha256sum.txt`. Remove Windows and Unix directory components from imported filenames and reject duplicate resulting names.
 
    ```text
    <checksum>  <filename>
