@@ -115,7 +115,7 @@ Verification updates apply to existing entries. A file without a checksum has no
 
 The legacy Gpg4win-compatible `<checksum>  <filename>` format remains supported. If `checksum_tree.csv` does not exist, the application imports `sha256sum.txt` from the same directory on the next read, including by `missing`. After successfully writing `checksum_tree.csv`, it deletes the unchanged source file. An existing `checksum_tree.csv` takes precedence and leaves `sha256sum.txt` untouched.
 
-The Gpg4win import sets the algorithm to `sha256` and all dates and the status to `-`. All rows are validated before import. Entries must name files directly in the directory.
+The Gpg4win import sets the algorithm to `sha256` and all dates and the status to `-`. Windows and Unix directory components are removed from filenames, so entries refer to files directly in the source directory. Duplicate resulting filenames cause the import to fail without deleting the source. All rows are validated before import.
 
 The `calculate` command preserves entries for deleted or excluded files. Use `orphaned` to review absent files and `clean` to remove their entries. Existing excluded or hidden files are retained. Cleanup does not delete data files. An invalid manifest causes an error and is left unchanged. Manifests are written through a temporary file and an atomic replacement.
 

@@ -6,6 +6,7 @@ import csv
 import fnmatch
 import hashlib
 import io
+import ntpath
 import os
 import re
 import stat
@@ -104,7 +105,7 @@ def parse_gpg4win(path: Path, content: str) -> dict[str, Record]:
         try:
             if line[64:66] != "  ":
                 raise ValueError("Expected SHA-256 checksum, two spaces, and filename")
-            digest, name = line[:64].lower(), line[66:]
+            digest, name = line[:64].lower(), ntpath.basename(line[66:])
             validate_entry(name, digest)
             if name in records:
                 raise ValueError("Duplicate filename")
