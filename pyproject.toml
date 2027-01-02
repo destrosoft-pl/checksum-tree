@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "checksum-tree"
-version = "1.0.0"
+version = "1.1.0"
 description = "Recursive file checksum manifests"
 requires-python = ">=3.10"
 

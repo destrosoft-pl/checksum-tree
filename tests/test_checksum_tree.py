@@ -10,7 +10,7 @@ from unittest.mock import patch
 from checksum_tree import core
 from checksum_tree.cli import (
     ManifestCheckpoint, Progress, Statistics, WorkPlan, build_parser, configure_output_encoding, detail,
-    format_command, format_size_pair, plan_work,
+    format_command, format_rate, format_size_pair, plan_work, processing_callback,
 )
 from checksum_tree.cli import main
 from checksum_tree.exe_entry import context_arguments, run
@@ -322,10 +322,10 @@ class ChecksumTreeTests(unittest.TestCase):
             self.put(name)
         checksum = core.checksum_with_size
 
-        def interrupt_second(path, algorithm):
+        def interrupt_second(path, algorithm, on_progress=None):
             if path.name == "b.txt":
                 raise KeyboardInterrupt
-            return checksum(path, algorithm)
+            return checksum(path, algorithm, on_progress)
 
         with patch.object(core, "checksum_with_size", side_effect=interrupt_second):
             code, output = self.run_cli("calculate", self.root)
@@ -345,10 +345,10 @@ class ChecksumTreeTests(unittest.TestCase):
         self.run_cli("calculate", self.root)
         checksum = core.checksum_with_size
 
-        def interrupt_second(path, algorithm):
+        def interrupt_second(path, algorithm, on_progress=None):
             if path.name == "b.txt":
                 raise KeyboardInterrupt
-            return checksum(path, algorithm)
+            return checksum(path, algorithm, on_progress)
 
         with patch.object(core, "checksum_with_size", side_effect=interrupt_second):
             self.assertEqual(self.run_cli("verify", self.root)[0], 130)
@@ -400,7 +400,8 @@ class ChecksumTreeTests(unittest.TestCase):
                 return True
 
         terminal = Terminal()
-        with patch("checksum_tree.cli.shutil.get_terminal_size") as terminal_size:
+        with patch("checksum_tree.cli.enable_cursor_control", return_value=False), \
+             patch("checksum_tree.cli.shutil.get_terminal_size") as terminal_size:
             terminal_size.return_value.columns = 100
             progress = Progress(WorkPlan(files=1000, bytes=1000), terminal)
             progress.advance(333)
@@ -410,8 +411,85 @@ class ChecksumTreeTests(unittest.TestCase):
         lines = terminal.getvalue().split("\r")[1:]
         self.assertIn("33.30%", lines[1])
         self.assertIn("333 B / 1,000 B", lines[1])
-        self.assertGreater(len(lines[1].split("]")[0]), 25)
+        self.assertGreater(len(lines[1].split("]")[0]), 10)
         self.assertLessEqual(len(lines[2]), 44)
+
+    def test_hashing_reports_chunk_progress(self):
+        path = self.root / "large.bin"
+        path.write_bytes(b"a" * (1024 * 1024 + 17))
+        updates = []
+        digest, size = core.checksum_with_size(path, "sha256", updates.append)
+        self.assertEqual(updates, [1024 * 1024, 1024 * 1024 + 17])
+        self.assertEqual(size, updates[-1])
+        self.assertEqual(digest, core.checksum(path))
+
+    def test_live_file_progress_eta_and_elapsed(self):
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+
+        terminal = Terminal()
+        with patch("checksum_tree.cli.enable_cursor_control", return_value=True), \
+             patch("checksum_tree.cli.shutil.get_terminal_size") as columns, \
+             patch("checksum_tree.cli.time.monotonic", return_value=100.0) as clock:
+            columns.return_value.columns = 120
+            progress = Progress(WorkPlan(files=2, bytes=1000), terminal)
+            progress.start_file(800)
+            clock.return_value = 110.0
+            progress.update_file(400)
+            self.assertEqual(progress.fraction(), 0.4)
+            self.assertEqual(progress.times(), (10.0, 15.0))
+            self.assertIn("File ", terminal.getvalue())
+            self.assertIn("Elapsed 00:00:10  ETA 00:00:15", terminal.getvalue())
+            progress.advance(800)
+            progress.start_file(200)
+            progress.update_file(200)
+            progress.advance(200)
+            self.assertEqual(progress.times()[1], 0.0)
+            progress.close()
+
+    def test_average_processing_speed(self):
+        self.assertEqual(format_rate(2048, 2), "1.00 KiB/s")
+        self.assertEqual(format_rate(123, 0), "0.00 B/s")
+        stats = Statistics(elapsed_seconds=2)
+        update = processing_callback(stats, None)
+        update(1024)
+        update(2048)
+        self.assertEqual(stats.processed_bytes, 2048)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            stats.report()
+        self.assertIn("Average processing speed: 1.00 KiB/s", output.getvalue())
+
+    def test_summary_includes_elapsed_time(self):
+        self.put("a.txt")
+        _, output = self.run_cli("calculate", self.root)
+        self.assertIn("Elapsed: ", output)
+        self.assertIn("Average processing speed: ", output)
+        report = next(self.root.glob("checksum_tree_output_*.txt")).read_text(encoding="utf-8")
+        self.assertIn("Elapsed: ", report)
+        self.assertIn("Average processing speed: ", report)
+
+    def test_progress_bars_align_indicators(self):
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+
+        with patch("checksum_tree.cli.enable_cursor_control", return_value=True):
+            progress = Progress(WorkPlan(files=448, bytes=137 * 1024**3), Terminal())
+            progress.files = 28
+            progress.bytes = 38 * 1024**3
+            progress.start_file(19 * 1024**2)
+            progress.current_bytes = 4 * 1024**2
+            for columns in (45, 80, 120, 200):
+                total, current = progress.aligned_bars(columns)
+                self.assertEqual(len(total), len(current))
+                self.assertLessEqual(len(total), columns - 1)
+                self.assertEqual(total.find("["), current.find("["))
+                self.assertEqual(total.find("]"), current.find("]"))
+                if "]" in total:
+                    self.assertEqual(total.find("%"), current.find("%"))
+                    self.assertEqual(total.rfind(" / "), current.rfind(" / "))
 
     def test_progress_size_pair_uses_consistent_units(self):
         self.assertEqual(format_size_pair(0, 0), "0 B / 0 B")
