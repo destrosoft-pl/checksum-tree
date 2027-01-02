@@ -15,7 +15,7 @@ import zlib
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 MANIFEST = "checksum_tree.csv"
 GPG4WIN_MANIFEST = "sha256sum.txt"
@@ -197,11 +197,14 @@ def is_hidden(path: Path, metadata: os.stat_result | None = None) -> bool:
     return bool(getattr(metadata, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_HIDDEN", 0x2))
 
 
-def checksum(path: Path, algorithm: str = ALGORITHM) -> str:
-    return checksum_with_size(path, algorithm)[0]
+def checksum(path: Path, algorithm: str = ALGORITHM, on_progress: Callable[[int], None] | None = None) -> str:
+    if on_progress is None:
+        return checksum_with_size(path, algorithm)[0]
+    return checksum_with_size(path, algorithm, on_progress)[0]
 
 
-def checksum_with_size(path: Path, algorithm: str = ALGORITHM) -> tuple[str, int]:
+def checksum_with_size(path: Path, algorithm: str = ALGORITHM,
+                       on_progress: Callable[[int], None] | None = None) -> tuple[str, int]:
     before = path.stat(follow_symlinks=False)
     if not stat.S_ISREG(before.st_mode):
         raise ValueError(f"Not a regular non-symlink file: {path}")
@@ -209,12 +212,16 @@ def checksum_with_size(path: Path, algorithm: str = ALGORITHM) -> tuple[str, int
         raise ValueError(f"Unsupported algorithm: {algorithm}")
     digest = None if algorithm == "crc32" else hashlib.new(algorithm, usedforsecurity=False)
     crc = 0
+    processed = 0
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             if digest is None:
                 crc = zlib.crc32(chunk, crc)
             else:
                 digest.update(chunk)
+            processed += len(chunk)
+            if on_progress is not None:
+                on_progress(processed)
     after = path.stat(follow_symlinks=False)
     if (not stat.S_ISREG(after.st_mode)
             or (before.st_size, before.st_mtime_ns, before.st_ino) != (after.st_size, after.st_mtime_ns, after.st_ino)):
@@ -276,19 +283,21 @@ def walk(root: Path) -> Iterator[tuple[Path, list[tuple[Path, int]]]]:
         stack.extend((child, rules) for child in reversed(children))
 
 
-def calculate_file(path: Path, algorithm: str = ALGORITHM) -> Record:
+def calculate_file(path: Path, algorithm: str = ALGORITHM,
+                   on_progress: Callable[[int], None] | None = None) -> Record:
     if is_reserved(path.name):
         raise ValueError("Metadata files cannot be processed")
     if is_hidden(path):
         raise ValueError("Hidden files cannot be processed")
     records = read_manifest(path.parent)
-    record = Record(checksum(path, algorithm), algorithm, timestamp())
+    record = Record(checksum(path, algorithm, on_progress), algorithm, timestamp())
     records[path.name] = record
     write_manifest(path.parent, records)
     return record
 
 
-def verify_file(path: Path, cutoff: datetime | None = None) -> str:
+def verify_file(path: Path, cutoff: datetime | None = None,
+                on_progress: Callable[[int], None] | None = None) -> str:
     if is_reserved(path.name):
         raise ValueError("Metadata files cannot be processed")
     if is_hidden(path):
@@ -300,7 +309,7 @@ def verify_file(path: Path, cutoff: datetime | None = None) -> str:
     if cutoff and record.last_successful_verification_at != "-" and parse_date(record.last_successful_verification_at) >= cutoff:
         return "skipped"
     try:
-        digest = checksum(path, record.algorithm)
+        digest = checksum(path, record.algorithm, on_progress)
     except FileNotFoundError:
         records[path.name] = with_verification(record, "missing_file")
         write_manifest(path.parent, records)

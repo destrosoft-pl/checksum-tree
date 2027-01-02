@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import re
@@ -29,7 +30,7 @@ COLORS = {
     "failure": "\033[91m",
 }
 RESET = "\033[0m"
-CONSOLE_DETAIL_LIMIT = 1000
+CONSOLE_DETAIL_LIMIT = 100
 
 
 def configure_output_encoding() -> None:
@@ -76,13 +77,28 @@ class ManifestCheckpoint:
         return False
 
 
+def processing_callback(stats: Statistics, progress: Progress | None):
+    previous = 0
+
+    def update(processed: int) -> None:
+        nonlocal previous
+        stats.processed_bytes += processed - previous
+        previous = processed
+        if progress is not None and progress.enabled:
+            progress.update_file(processed)
+
+    return update
+
+
 def checksum_with_progress(path: Path, algorithm: str, size: int,
-                           progress: Progress | None) -> tuple[str, int]:
+                           progress: Progress | None, stats: Statistics) -> tuple[str, int]:
+    if progress is not None:
+        progress.start_file(size)
     try:
-        result = core.checksum_with_size(path, algorithm)
+        result = core.checksum_with_size(path, algorithm, processing_callback(stats, progress))
     except (OSError, ValueError):
         if progress is not None:
-            progress.advance(size)
+            progress.advance(size, completed=False)
         raise
     if progress is not None:
         progress.advance(result[1])
@@ -101,43 +117,166 @@ def format_size_pair(processed: int, total: int) -> str:
     return f"{processed / scale:.2f} {units[unit]} / {total / scale:.2f} {units[unit]}"
 
 
+def format_rate(processed: int, elapsed: float) -> str:
+    rate = processed / elapsed if elapsed > 0 else 0.0
+    units = ("B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB")
+    unit = 0
+    while rate >= 1024 and unit < len(units) - 1:
+        rate /= 1024
+        unit += 1
+    return f"{rate:.2f} {units[unit]}/s"
+
+
+def format_duration(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    hours, seconds = divmod(seconds, 3600)
+    minutes, seconds = divmod(seconds, 60)
+    return f"{hours:02}:{minutes:02}:{seconds:02}"
+
+
+def enable_cursor_control(stream: TextIO) -> bool:
+    if not stream.isatty() or os.environ.get("TERM") == "dumb":
+        return False
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        import msvcrt
+
+        handle = msvcrt.get_osfhandle(stream.fileno())
+        mode = ctypes.c_uint32()
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.GetConsoleMode.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32))
+        kernel.SetConsoleMode.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+        return bool(kernel.GetConsoleMode(handle, ctypes.byref(mode))
+                    and kernel.SetConsoleMode(handle, mode.value | 0x0004))
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        return False
+
+
 class Progress:
-    def __init__(self, plan: WorkPlan, stream: TextIO = sys.stderr):
+    def __init__(self, plan: WorkPlan, stream: TextIO = sys.stderr, started_at: float | None = None):
         self.plan = plan
         self.stream = stream
         self.files = 0
         self.bytes = 0
+        self.current_size: int | None = None
+        self.current_bytes = 0
+        self.current_active = False
+        self.started_at = time.monotonic() if started_at is None else started_at
+        self.rate_started_at = time.monotonic()
         self.last_draw = 0.0
         self.last_width = 0
+        self.rendered = False
         self.enabled = stream.isatty() and plan.files > 0
+        self.multiline = self.enabled and enable_cursor_control(stream)
         if self.enabled:
             self.stream.write("\n" + colorize("Progress", "section", supports_color()) + "\n")
             self.draw()
 
-    def draw(self) -> None:
-        fraction = min(self.bytes / self.plan.bytes, 1.0) if self.plan.bytes else min(self.files / self.plan.files, 1.0)
-        size = format_size_pair(self.bytes, self.plan.bytes)
-        status = f" {fraction:7.2%}  {self.files:,}/{self.plan.files:,} files  {size}"
-        columns = shutil.get_terminal_size(fallback=(100, 24)).columns
-        width = min(72, max(0, columns - len(status) - 3))
-        if not width:
-            status = f" {fraction:7.2%}  {size}"
-            width = min(72, max(0, columns - len(status) - 3))
-        if width:
-            filled = int(fraction * width)
-            bar = "#" * filled + "-" * (width - filled)
-            line = f"[{bar}]{status}"
+    def fraction(self) -> float:
+        if self.plan.bytes:
+            in_flight = self.current_bytes if self.current_active else 0
+            return min((self.bytes + in_flight) / self.plan.bytes, 1.0)
+        return min(self.files / self.plan.files, 1.0) if self.plan.files else 0.0
+
+    def times(self) -> tuple[float, float | None]:
+        now = time.monotonic()
+        elapsed = max(0.0, now - self.started_at)
+        fraction = self.fraction()
+        if self.files >= self.plan.files and not self.current_active:
+            return elapsed, 0.0
+        rate_elapsed = now - self.rate_started_at
+        eta = rate_elapsed * (1 - fraction) / fraction if fraction > 0 and rate_elapsed > 0 else None
+        return elapsed, eta
+
+    @staticmethod
+    def bar_line(label: str, fraction: float, status: str, columns: int) -> str:
+        prefix = label + " "
+        width = min(72, columns - 1 - len(prefix) - len(status) - 2)
+        if width < 1:
+            return (prefix + status.strip())[:max(0, columns - 1)]
+        filled = int(min(max(fraction, 0.0), 1.0) * width)
+        return f"{prefix}[{'#' * filled}{'-' * (width - filled)}]{status}"
+
+    def aligned_bars(self, columns: int) -> tuple[str, str]:
+        fraction = self.fraction()
+        total_bytes = self.bytes + (self.current_bytes if self.current_active else 0)
+        total_size = format_size_pair(total_bytes, self.plan.bytes).split(" / ")
+        file_size = (format_size_pair(self.current_bytes, self.current_size).split(" / ")
+                     if self.current_size is not None else ("", ""))
+        processed_width = max(len(total_size[0]), len(file_size[0]))
+        size_width = max(len(total_size[1]), len(file_size[1]))
+        count = f"{self.files:,}/{self.plan.files:,} files"
+        count_width = len(count)
+
+        def status(percent: str, file_count: str, size: tuple[str, str] | list[str]) -> str:
+            return (f" {percent:>7}  {file_count:>{count_width}}  "
+                    f"{size[0]:>{processed_width}} / {size[1]:>{size_width}}")
+
+        total_status = status(f"{fraction:.2%}", count, total_size)
+        if self.current_size is None:
+            part = 0.0
+            file_status = status("--", "", file_size)
         else:
-            line = f"{fraction:.2%}"
-        padding = max(0, min(self.last_width, columns - 1) - len(line))
-        self.stream.write(f"\r{line}{' ' * padding}")
-        self.last_width = len(line)
+            part = (min(self.current_bytes / self.current_size, 1.0)
+                    if self.current_size else float(not self.current_active))
+            file_status = status(f"{part:.2%}", "", file_size)
+        return (self.bar_line("Total", fraction, total_status, columns),
+                self.bar_line("File ", part, file_status, columns))
+
+    def draw(self) -> None:
+        columns = shutil.get_terminal_size(fallback=(100, 24)).columns
+        fraction = self.fraction()
+        total_bytes = self.bytes + (self.current_bytes if self.current_active else 0)
+        status = (f" {fraction:7.2%}  {self.files:,}/{self.plan.files:,} files  "
+                  f"{format_size_pair(total_bytes, self.plan.bytes)}")
+        overall = self.bar_line("Total", fraction, status, columns)
+        if self.multiline:
+            overall, current = self.aligned_bars(columns)
+            elapsed, eta = self.times()
+            timing = f"Elapsed {format_duration(elapsed)}  ETA {format_duration(eta) if eta is not None else '--:--:--'}"
+            timing = timing[:max(0, columns - 1)]
+            if self.rendered:
+                self.stream.write("\x1b[2A\r")
+            self.stream.write(f"\r\x1b[2K{overall}\n\r\x1b[2K{current}\n\r\x1b[2K{timing}")
+        else:
+            # Keep timing visible when cursor movement is unavailable.
+            if columns >= 80:
+                elapsed, eta = self.times()
+                status += f"  E {format_duration(elapsed)}  ETA {format_duration(eta) if eta is not None else '--:--:--'}"
+                if self.current_size is not None:
+                    part = (min(self.current_bytes / self.current_size, 1.0)
+                            if self.current_size else float(not self.current_active))
+                    if columns >= 120:
+                        filled = int(part * 6)
+                        status += f"  File [{'#' * filled}{'-' * (6 - filled)}] {part:.1%}"
+                    else:
+                        status += f"  File {part:.1%}"
+                overall = self.bar_line("Total", fraction, status, columns)
+            padding = max(0, min(self.last_width, columns - 1) - len(overall))
+            self.stream.write(f"\r{overall}{' ' * padding}")
+            self.last_width = len(overall)
         self.stream.flush()
+        self.rendered = True
         self.last_draw = time.monotonic()
 
-    def advance(self, size: int) -> None:
+    def start_file(self, size: int) -> None:
+        self.current_size = size
+        self.current_bytes = 0
+        self.current_active = True
+
+    def update_file(self, processed: int) -> None:
+        self.current_bytes = processed
+        if self.enabled and time.monotonic() - self.last_draw >= 0.1:
+            self.draw()
+
+    def advance(self, size: int, completed: bool = True) -> None:
         self.files += 1
         self.bytes += size
+        if self.current_size is not None and completed:
+            self.current_bytes = self.current_size
+        self.current_active = False
         if self.enabled and (time.monotonic() - self.last_draw >= 0.1 or self.files >= self.plan.files):
             self.draw()
 
@@ -146,7 +285,6 @@ class Progress:
             self.draw()
             self.stream.write("\n")
             self.stream.flush()
-
 
 def plan_work(root: Path, args: argparse.Namespace, cutoff: datetime | None) -> WorkPlan:
     plan = WorkPlan()
@@ -255,6 +393,8 @@ class Statistics:
     missing_files: int = 0
     removed_entries: int = 0
     interrupted: bool = False
+    elapsed_seconds: float | None = None
+    processed_bytes: int = 0
 
     def report(self, mode: str | None = None, invocation: Invocation | None = None) -> None:
         enabled = supports_color()
@@ -277,6 +417,9 @@ class Statistics:
         print(colorize("Summary", "section", enabled))
         if self.interrupted:
             print(colorize("Status: Interrupted", "pending", enabled))
+        if self.elapsed_seconds is not None:
+            print(f"Elapsed: {format_duration(self.elapsed_seconds)}")
+            print(f"Average processing speed: {format_rate(self.processed_bytes, self.elapsed_seconds)}")
         if mode is not None:
             print(colorize(f"Mode: {mode}", "heading", enabled))
         if invocation is not None:
@@ -413,7 +556,9 @@ def process_tree(args: argparse.Namespace, stats: Statistics, details: TextIO | 
     cutoff = None
     if args.command == "verify":
         cutoff = core.months_ago(args.months) if args.months else args.before
-    progress = Progress(plan_work(root, args, cutoff)) if args.command in ("calculate", "verify") else None
+    started_at = time.monotonic()
+    progress = (Progress(plan_work(root, args, cutoff), started_at=started_at)
+                if args.command in ("calculate", "verify") else None)
     try:
         return process_planned(args, stats, details, root, cutoff, progress)
     finally:
@@ -473,7 +618,7 @@ def process_planned(args: argparse.Namespace, stats: Statistics, details: TextIO
                         if record is not None and not args.force:
                             continue
                         stats.to_calculate += 1
-                        digest, size = checksum_with_progress(path, args.algorithm, size, progress)
+                        digest, size = checksum_with_progress(path, args.algorithm, size, progress, stats)
                         records[path.name] = core.Record(digest, args.algorithm, core.timestamp())
                         checkpoint.mark_changed()
                         stats.calculated += 1
@@ -486,7 +631,7 @@ def process_planned(args: argparse.Namespace, stats: Statistics, details: TextIO
                         detail(details, "skipped", str(path), size=size)
                         continue
                     else:
-                        digest, size = checksum_with_progress(path, record.algorithm, size, progress)
+                        digest, size = checksum_with_progress(path, record.algorithm, size, progress, stats)
                         if digest != record.digest:
                             records[path.name] = core.with_verification(record, "mismatch")
                             checkpoint.mark_changed()
@@ -516,6 +661,22 @@ def process_planned(args: argparse.Namespace, stats: Statistics, details: TextIO
     return int(failed)
 
 
+def run_file_with_progress(size: int | None, operation, stats: Statistics):
+    if size is None:
+        return operation(None)
+    progress = Progress(WorkPlan(files=1, bytes=size))
+    progress.start_file(size)
+    try:
+        result = operation(processing_callback(stats, progress))
+        progress.advance(size)
+        return result
+    except (OSError, ValueError):
+        progress.advance(size, completed=False)
+        raise
+    finally:
+        progress.close()
+
+
 def execute(args: argparse.Namespace, stats: Statistics, details: TextIO) -> int:
     if args.command in ("calculate-file", "verify-file"):
         path = args.file.absolute()
@@ -526,11 +687,12 @@ def execute(args: argparse.Namespace, stats: Statistics, details: TextIO) -> int
         stats.count_file(record is not None)
         if args.command == "calculate-file":
             stats.to_calculate += 1
-            core.calculate_file(path, args.algorithm)
+            run_file_with_progress(size, lambda callback: core.calculate_file(path, args.algorithm, callback), stats)
             stats.calculated += 1
             detail(details, "calculated", str(path), size=size)
             return 0
-        result = core.verify_file(path)
+        result = run_file_with_progress(size if record is not None else None,
+                                        lambda callback: core.verify_file(path, on_progress=callback), stats)
         stats.verified += int(result == "verified")
         stats.mismatches += int(result == "mismatch")
         stats.missing_files += int(result == "missing-file")
@@ -573,6 +735,7 @@ def main(argv: list[str] | None = None) -> int:
     stats = Statistics()
     with tempfile.SpooledTemporaryFile(max_size=1024 * 1024, mode="w+", encoding="utf-8") as details:
         fatal_error = False
+        task_started = time.monotonic()
         try:
             result = execute(args, stats, details)
         except KeyboardInterrupt:
@@ -583,6 +746,7 @@ def main(argv: list[str] | None = None) -> int:
             fatal_error = True
             detail(details, "error", message=str(exc))
             result = 2
+        stats.elapsed_seconds = time.monotonic() - task_started
         report_path = None
         try:
             report_path = save_output(args, stats, details, started, invocation)
